@@ -53,8 +53,7 @@ if brotli:
 def _create_http_connection(http_class, source_address, *args, **kwargs):
     hc = http_class(*args, **kwargs)
 
-    if hasattr(hc, '_create_connection'):
-        hc._create_connection = create_connection
+    hc._create_connection = create_connection
 
     if source_address is not None:
         hc.source_address = (source_address, 0)
@@ -161,17 +160,8 @@ class HTTPHandler(urllib.request.AbstractHTTPHandler):
         if decoded_response is not None:
             resp = urllib.request.addinfourl(io.BytesIO(decoded_response), old_resp.headers, old_resp.url, old_resp.code)
             resp.msg = old_resp.msg
-        # Percent-encode redirect URL of Location HTTP header to satisfy RFC 3986 (see
-        # https://github.com/ytdl-org/youtube-dl/issues/6457).
-        if 300 <= resp.code < 400:
-            location = resp.headers.get('Location')
-            if location:
-                # As of RFC 2616 default charset is iso-8859-1 that is respected by Python 3
-                location = location.encode('iso-8859-1').decode()
-                location_escaped = normalize_url(location)
-                if location != location_escaped:
-                    del resp.headers['Location']
-                    resp.headers['Location'] = location_escaped
+            resp.reason = old_resp.reason
+
         return resp
 
     https_request = http_request
@@ -185,8 +175,6 @@ def make_socks_conn_class(base_class, socks_proxy):
     proxy_args = make_socks_proxy_opts(socks_proxy)
 
     class SocksConnection(base_class):
-        _create_connection = create_connection
-
         def connect(self):
             self.sock = create_connection(
                 (proxy_args['addr'], proxy_args['port']),
@@ -224,7 +212,8 @@ class RedirectHandler(urllib.request.HTTPRedirectHandler):
         # Technically the Cookie header should be in unredirected_hdrs,
         # however in practice some may set it in normal headers anyway.
         # We will remove it here to prevent any leaks.
-        remove_headers = ['Cookie']
+        # Also remove the Authorization header to align behavior with RequestsRH.
+        remove_headers = ['Cookie', 'Authorization']
 
         new_method = get_redirect_method(req.get_method(), code)
         # only remove payload if method changed (e.g. POST to GET)
@@ -296,13 +285,9 @@ class UrllibResponseAdapter(Response):
     """
 
     def __init__(self, res: http.client.HTTPResponse | urllib.response.addinfourl):
-        # addinfourl: In Python 3.9+, .status was introduced and .getcode() was deprecated [1]
-        # HTTPResponse: .getcode() was deprecated, .status always existed [2]
-        # 1. https://docs.python.org/3/library/urllib.request.html#urllib.response.addinfourl.getcode
-        # 2. https://docs.python.org/3.10/library/http.client.html#http.client.HTTPResponse.status
         super().__init__(
             fp=res, headers=res.headers, url=res.url,
-            status=getattr(res, 'status', None) or res.getcode(), reason=getattr(res, 'reason', None))
+            status=res.status, reason=getattr(res, 'reason', None))
 
     def read(self, amt=None):
         if self.closed:
@@ -317,7 +302,15 @@ class UrllibResponseAdapter(Response):
                 # urllib's addinfourl does not close the underlying fp automatically when fully read
                 if isinstance(underlying, io.BytesIO):
                     # data URLs or in-memory responses (e.g. gzip/deflate/brotli decoded)
-                    if underlying.tell() >= len(underlying.getbuffer()):
+                    position = underlying.tell()
+                    # Avoid getbuffer(): it triggers the Python Buffer Protocol & creates a "lock" on the memory
+                    # Use seek() instead of getvalue():
+                    # on PyPy, after a partial read, every call to getvalue() rebuilds the whole buffer
+                    # https://github.com/pypy/pypy/blob/release-pypy3.12-v8.0.1/rpython/rlib/rStringIO.py#L129-L149
+                    # https://github.com/pypy/pypy/blob/release-pypy3.12-v8.0.1/rpython/rlib/rStringIO.py#L42-L50
+                    size = underlying.seek(0, io.SEEK_END)
+                    underlying.seek(position)
+                    if position >= size:
                         self.close()
                 elif isinstance(underlying, io.BufferedReader) and amt is None:
                     # file URLs.
@@ -329,7 +322,7 @@ class UrllibResponseAdapter(Response):
             return data
         except Exception as e:
             handle_response_read_exceptions(e)
-            raise e
+            raise
 
 
 def handle_sslerror(e: ssl.SSLError):
